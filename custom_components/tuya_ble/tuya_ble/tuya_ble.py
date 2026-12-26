@@ -6,6 +6,8 @@ import logging
 import secrets
 import time
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
+from itertools import count
 from struct import pack, unpack
 
 from bleak.backends.device import BLEDevice
@@ -46,6 +48,34 @@ _LOGGER = logging.getLogger(__name__)
 BLEAK_EXCEPTIONS = (*BLEAK_RETRY_EXCEPTIONS, OSError)
 
 
+@dataclass(frozen=True)
+class _DataPointWrite:
+    """A requested value kept separate from the device's published state."""
+
+    id: int
+    type: TuyaBLEDataPointType
+    value: bytes | bool | int | str
+    revision: int
+
+    def encode(self) -> bytes:
+        match self.type:
+            case TuyaBLEDataPointType.DT_RAW | TuyaBLEDataPointType.DT_BITMAP:
+                return self.value
+            case TuyaBLEDataPointType.DT_BOOL:
+                return pack(">B", 1 if self.value else 0)
+            case TuyaBLEDataPointType.DT_VALUE:
+                return pack(">i", self.value)
+            case TuyaBLEDataPointType.DT_ENUM:
+                if self.value > 0xFFFF:
+                    return pack(">I", self.value)
+                elif self.value > 0xFF:
+                    return pack(">H", self.value)
+                else:
+                    return pack(">B", self.value)
+            case TuyaBLEDataPointType.DT_STRING:
+                return self.value.encode()
+
+
 class TuyaBLEDataPoint:
     def __init__(
         self,
@@ -58,6 +88,7 @@ class TuyaBLEDataPoint:
     ) -> None:
         self._owner = owner
         self._id = id
+        self._revisions = count()
         self._value = value
         self._changed_by_device = False
         self._update_from_device(timestamp, flags, type, value)
@@ -69,29 +100,19 @@ class TuyaBLEDataPoint:
         type: TuyaBLEDataPointType,
         value: bytes | bool | int | str,
     ) -> None:
+        self._revision = next(self._revisions)
         self._timestamp = timestamp
         self._flags = flags
         self._type = type
         self._changed_by_device = self._value != value
         self._value = value
 
-    def _get_value(self) -> bytes:
-        match self._type:
-            case TuyaBLEDataPointType.DT_RAW | TuyaBLEDataPointType.DT_BITMAP:
-                return self._value
-            case TuyaBLEDataPointType.DT_BOOL:
-                return pack(">B", 1 if self._value else 0)
-            case TuyaBLEDataPointType.DT_VALUE:
-                return pack(">i", self._value)
-            case TuyaBLEDataPointType.DT_ENUM:
-                if self._value > 0xFFFF:
-                    return pack(">I", self._value)
-                elif self._value > 0xFF:
-                    return pack(">H", self._value)
-                else:
-                    return pack(">B", self._value)
-            case TuyaBLEDataPointType.DT_STRING:
-                return self._value.encode()
+    def _confirm_write(self, write: _DataPointWrite) -> None:
+        # A notification or a newer confirmed write may have arrived meanwhile.
+        if write.revision > self._revision:
+            self._revision = write.revision
+            self._value = write.value
+            self._changed_by_device = False
 
     @property
     def id(self) -> int:
@@ -120,23 +141,20 @@ class TuyaBLEDataPoint:
     async def set_value(self, value: bytes | bool | int | str) -> None:
         match self._type:
             case TuyaBLEDataPointType.DT_RAW | TuyaBLEDataPointType.DT_BITMAP:
-                self._value = bytes(value)
+                value = bytes(value)
             case TuyaBLEDataPointType.DT_BOOL:
-                self._value = bool(value)
+                value = bool(value)
             case TuyaBLEDataPointType.DT_VALUE:
-                self._value = int(value)
+                value = int(value)
             case TuyaBLEDataPointType.DT_ENUM:
                 value = int(value)
-                if value >= 0:
-                    self._value = value
-                else:
+                if value < 0:
                     raise TuyaBLEEnumValueError()
-
             case TuyaBLEDataPointType.DT_STRING:
-                self._value = str(value)
+                value = str(value)
 
-        self._changed_by_device = False
-        await self._owner._update_from_user(self._id)
+        write = _DataPointWrite(self._id, self._type, value, next(self._revisions))
+        await self._owner._update_from_user(write)
 
 
 class TuyaBLEDataPoints:
@@ -144,7 +162,7 @@ class TuyaBLEDataPoints:
         self._owner = owner
         self._datapoints: dict[int, TuyaBLEDataPoint] = {}
         self._update_started: int = 0
-        self._updated_datapoints: list[int] = []
+        self._updated_datapoints: dict[int, _DataPointWrite] = {}
 
     def __len__(self) -> int:
         return len(self._datapoints)
@@ -176,9 +194,11 @@ class TuyaBLEDataPoints:
     async def end_update(self) -> None:
         if self._update_started > 0:
             self._update_started -= 1
-            if self._update_started == 0 and len(self._updated_datapoints) > 0:
-                await self._owner._send_datapoints(self._updated_datapoints)
-                self._updated_datapoints = []
+            if self._update_started == 0 and self._updated_datapoints:
+                # Detach before awaiting so a failed batch cannot be replayed.
+                writes = list(self._updated_datapoints.values())
+                self._updated_datapoints.clear()
+                await self._owner._send_datapoints(writes)
 
     def _update_from_device(
         self,
@@ -196,13 +216,12 @@ class TuyaBLEDataPoints:
                 self, dp_id, timestamp, flags, type, value
             )
 
-    async def _update_from_user(self, dp_id: int) -> None:
+    async def _update_from_user(self, write: _DataPointWrite) -> None:
         if self._update_started > 0:
-            if dp_id in self._updated_datapoints:
-                self._updated_datapoints.remove(dp_id)
-            self._updated_datapoints.append(dp_id)
+            self._updated_datapoints.pop(write.id, None)
+            self._updated_datapoints[write.id] = write
         else:
-            await self._owner._send_datapoints([dp_id])
+            await self._owner._send_datapoints([write])
 
 
 global_connect_lock = asyncio.Lock()
@@ -253,9 +272,7 @@ class TuyaBLEDevice:
         self._input_buffer: bytearray | None = None
         self._input_expected_packet_num = 0
         self._input_expected_length = 0
-        self._input_expected_responses: dict[int,
-                                             asyncio.Future[int] | None] = {}
-        # self._input_future: asyncio.Future[int] | None = None
+        self._input_expected_responses: dict[int, asyncio.Future[int]] = {}
 
         self._datapoints = TuyaBLEDataPoints(self)
 
@@ -875,13 +892,17 @@ class TuyaBLEDevice:
         wait_for_response: bool = True,
         # retry: int | None = None,
     ) -> None:
-        """Send packet to device and optional read response."""
+        """Send a command, surfacing response timeouts unless stopped before send."""
         if self._expected_disconnect:
             return
         await self._ensure_connected()
         if self._expected_disconnect:
             return
-        await self._send_packet_while_connected(code, data, 0, wait_for_response)
+        confirmed = await self._send_packet_while_connected(
+            code, data, 0, wait_for_response
+        )
+        if wait_for_response and not confirmed:
+            raise asyncio.TimeoutError(f"Timed out waiting for {code.name} response")
 
     async def _send_response(
         self,
@@ -901,13 +922,8 @@ class TuyaBLEDevice:
         wait_for_response: bool,
         # retry: int | None = None
     ) -> bool:
-        """Send packet to device and optional read response."""
-        result = True
-        future: asyncio.Future | None = None
+        """Return False on response timeout so connection setup can retry."""
         seq_num = await self._get_seq_num()
-        if wait_for_response:
-            future = asyncio.Future()
-            self._input_expected_responses[seq_num] = future
 
         if response_to > 0:
             _LOGGER.debug(
@@ -926,8 +942,14 @@ class TuyaBLEDevice:
             )
         packets: list[bytes] = self._build_packets(
             seq_num, code, data, response_to)
-        await self._int_send_packet_while_connected(packets)
-        if future:
+        if not wait_for_response:
+            await self._int_send_packet_while_connected(packets)
+            return True
+
+        future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        self._input_expected_responses[seq_num] = future
+        try:
+            await self._int_send_packet_while_connected(packets)
             try:
                 await asyncio.wait_for(future, RESPONSE_WAIT_TIMEOUT)
             except asyncio.TimeoutError:
@@ -936,10 +958,12 @@ class TuyaBLEDevice:
                     self.address,
                     self.rssi,
                 )
-                result = False
-            self._input_expected_responses.pop(seq_num, None)
-
-        return result
+                return False
+            return True
+        finally:
+            if self._input_expected_responses.get(seq_num) is future:
+                del self._input_expected_responses[seq_num]
+                future.cancel()
 
     async def _int_send_packet_while_connected(
         self,
@@ -1023,7 +1047,7 @@ class TuyaBLEDevice:
                         packet,
                         False,
                     )
-                except:
+                except Exception:
                     _LOGGER.error(
                         "%s: Error during sending packet",
                         self.address,
@@ -1160,6 +1184,10 @@ class TuyaBLEDevice:
                     result = 0
                 self._is_paired = result == 0
 
+            case TuyaBLECode.FUN_SENDER_DPS if len(data) == 1:
+                # Some write acknowledgements carry a status, others are empty.
+                result = data[0]
+
             case TuyaBLECode.FUN_SENDER_DEVICE_STATUS:
                 if len(data) != 1:
                     raise TuyaBLEDataLengthError()
@@ -1225,7 +1253,7 @@ class TuyaBLEDevice:
 
         if response_to != 0:
             future = self._input_expected_responses.pop(response_to, None)
-            if future:
+            if future and not future.done():
                 _LOGGER.debug(
                     "%s: Received expected response to #%s, result: %s",
                     self.address,
@@ -1353,12 +1381,11 @@ class TuyaBLEDevice:
         elif len(self._input_buffer) == self._input_expected_length:
             self._parse_input()
 
-    async def _send_datapoints_v3(self, datapoint_ids: list[int]) -> None:
+    async def _send_datapoints_v3(self, writes: list[_DataPointWrite]) -> None:
         """Send new values of datapoints to the device."""
         data = bytearray()
-        for dp_id in datapoint_ids:
-            dp = self._datapoints[dp_id]
-            value = dp._get_value()
+        for dp in writes:
+            value = dp.encode()
             _LOGGER.debug(
                 "%s: Sending datapoint update, id: %s, type: %s: value: %s",
                 self.address,
@@ -1370,10 +1397,14 @@ class TuyaBLEDevice:
             data += value
 
         await self._send_packet(TuyaBLECode.FUN_SENDER_DPS, data)
+        # A send skipped during stop also returns normally.
+        if not self._expected_disconnect:
+            for write in writes:
+                self._datapoints[write.id]._confirm_write(write)
 
-    async def _send_datapoints(self, datapoint_ids: list[int]) -> None:
+    async def _send_datapoints(self, writes: list[_DataPointWrite]) -> None:
         """Send new values of datapoints to the device."""
         if self._protocol_version == 3:
-            await self._send_datapoints_v3(datapoint_ids)
+            await self._send_datapoints_v3(writes)
         else:
             raise TuyaBLEDeviceError(0)
