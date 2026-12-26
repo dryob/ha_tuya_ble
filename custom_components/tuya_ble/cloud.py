@@ -61,7 +61,8 @@ _LOGGER = logging.getLogger(__name__)
 class TuyaCloudCacheItem:
     api: TuyaOpenAPI | None
     login: dict[str, Any]
-    credentials: dict[str, dict[str, Any]]
+    # None means the device list hasn't loaded yet. An empty dict is a valid result.
+    credentials: dict[str, dict[str, Any]] | None = None
 
 
 CONF_TUYA_LOGIN_KEYS = [
@@ -161,7 +162,7 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
                     cache_item.api = api
                     cache_item.login = login
                 else:
-                    _cache[cache_key] = TuyaCloudCacheItem(api, login, {})
+                    _cache[cache_key] = TuyaCloudCacheItem(api, login)
 
         return response
 
@@ -180,6 +181,7 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
         if devices_response.get(TUYA_RESPONSE_SUCCESS):
             devices = devices_response.get(TUYA_RESPONSE_RESULT)
             if isinstance(devices, Iterable):
+                credentials = item.credentials or {}
                 for device in devices:
                     fi_response = await self._hass.async_add_executor_job(
                         item.api.get,
@@ -193,7 +195,7 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
                                 factory_info[TUYA_FACTORY_INFO_MAC][i : i + 2]
                                 for i in range(0, 12, 2)
                             ).upper()
-                            item.credentials[mac] = {
+                            credentials[mac] = {
                                 CONF_ADDRESS: mac,
                                 CONF_UUID: device.get("uuid"),
                                 CONF_LOCAL_KEY: device.get("local_key"),
@@ -204,6 +206,7 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
                                 CONF_PRODUCT_MODEL: device.get("model"),
                                 CONF_PRODUCT_NAME: device.get("product_name"),
                             }
+                item.credentials = credentials
 
     async def build_cache(self) -> None:
         entries = self._hass.config_entries.async_entries
@@ -216,10 +219,10 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
                 continue
             key = self._get_cache_key(login)
             item = _cache.get(key)
-            if item is None or len(item.credentials) == 0:
+            if item is None or not item.credentials:
                 if self._is_login_success(await self._login(login, True)):
                     item = _cache.get(key)
-                    if item and len(item.credentials) == 0:
+                    if item and not item.credentials:
                         await self._fill_cache_item(item)
 
     def get_login_from_cache(self) -> None:
@@ -253,8 +256,8 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
             if self._has_login(self._data):
                 cache_key = self._get_cache_key(self._data)
             else:
-                for key in _cache.keys():
-                    if _cache[key].credentials.get(address) is not None:
+                for key, cached in _cache.items():
+                    if cached.credentials is not None and address in cached.credentials:
                         cache_key = key
                         break
             if cache_key is None:
@@ -265,8 +268,10 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
                     item = _cache.get(cache_key)
                     if item:
                         await self._fill_cache_item(item)
+            elif item.credentials is None:
+                await self._fill_cache_item(item)
 
-            if item:
+            if item and item.credentials is not None:
                 credentials = item.credentials.get(address)
 
             if save_data and not same_device:
