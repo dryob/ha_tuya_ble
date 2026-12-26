@@ -5,7 +5,7 @@ import hashlib
 import logging
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from struct import pack, unpack
 
 from bleak.backends.device import BLEDevice
@@ -222,6 +222,9 @@ class TuyaBLEDevice:
         self._advertisement_data = advertisement_data
         self._operation_lock = asyncio.Lock()
         self._connect_lock = asyncio.Lock()
+        self._connection_tasks: set[asyncio.Task[None]] = set()
+        self._discard_task: asyncio.Task[None] | None = None
+        self._stop_task: asyncio.Task[None] | None = None
         self._client: BleakClientWithServiceCache | None = None
         self._expected_disconnect = False
         self._connected_callbacks: list[Callable[[], None]] = []
@@ -485,11 +488,22 @@ class TuyaBLEDevice:
     async def stop(self) -> None:
         """Stop the TuyaBLE."""
         _LOGGER.debug("%s: Stop", self.address)
-        await self._execute_disconnect()
+        self._disconnect()
+        cleanup = self._stop_task
+        if cleanup is None:
+            return
+        current = asyncio.current_task()
+        if current in self._connection_tasks or current in (cleanup, self._discard_task):
+            # A backend calling stop from inside its own work cannot join itself.
+            return
+        await asyncio.shield(cleanup)
 
     def _disconnected(self, client: BleakClientWithServiceCache) -> None:
         """Disconnected callback."""
+        if client is not self._client:
+            return
         was_paired = self._is_paired
+        self._client = None
         self._is_paired = False
         self._fire_disconnected_callbacks()
         if self._expected_disconnect:
@@ -499,7 +513,6 @@ class TuyaBLEDevice:
                 self.rssi,
             )
             return
-        self._client = None
         _LOGGER.warning(
             "%s: Device unexpectedly disconnected; RSSI: %s",
             self.address,
@@ -511,35 +524,77 @@ class TuyaBLEDevice:
                 self.address,
                 self.rssi,
             )
-            asyncio.create_task(self._reconnect())
+            task = self._start_connection_task(self._reconnect_loop())
+            task.add_done_callback(self._background_done)
+
+    def _background_done(self, task: asyncio.Task[None]) -> None:
+        """Observe errors even if there is no caller left to await the task."""
+        if task is self._stop_task:
+            self._stop_task = None
+        if not task.cancelled() and (error := task.exception()) is not None:
+            _LOGGER.error(
+                "%s: Background connection error", self.address, exc_info=error
+            )
 
     def _disconnect(self) -> None:
-        """Disconnect from device."""
-        asyncio.create_task(self._execute_timed_disconnect())
+        """Block new connections before cancelling any pending attempts."""
+        if self._expected_disconnect:
+            return
+        self._expected_disconnect = True
+        current = asyncio.current_task()
+        for task in self._connection_tasks:
+            if task is not current and not task.cancelling():
+                task.cancel()
+        self._stop_task = asyncio.create_task(self._execute_disconnect())
+        self._stop_task.add_done_callback(self._background_done)
 
-    async def _execute_timed_disconnect(self) -> None:
-        """Execute timed disconnection."""
-        _LOGGER.debug(
-            "%s: Disconnecting",
-            self.address,
-        )
-        await self._execute_disconnect()
+    @staticmethod
+    async def _close_client(
+        client: BleakClientWithServiceCache, notifying: bool
+    ) -> None:
+        try:
+            if notifying and client.is_connected:
+                await client.stop_notify(CHARACTERISTIC_NOTIFY)
+        finally:
+            if client.is_connected:
+                await client.disconnect()
 
     async def _execute_disconnect(self) -> None:
-        """Execute disconnection."""
-        async with self._connect_lock:
-            client = self._client
-            self._expected_disconnect = True
+        """Drain only work created by this device, then release the live client."""
+        if self._connection_tasks:
+            await asyncio.gather(*self._connection_tasks, return_exceptions=True)
+        try:
+            if self._client:
+                await self._close_client(self._client, True)
+        finally:
             self._client = None
-            if client and client.is_connected:
-                await client.stop_notify(CHARACTERISTIC_NOTIFY)
-                await client.disconnect()
-        async with self._seq_num_lock:
-            self._current_seq_num = 1
+            self._is_paired = False
+            async with self._seq_num_lock:
+                self._current_seq_num = 1
+
+    def _start_connection_task(
+        self, work: Coroutine[None, None, None]
+    ) -> asyncio.Task[None]:
+        task = asyncio.create_task(work)
+        self._connection_tasks.add(task)
+        task.add_done_callback(self._connection_tasks.discard)
+        return task
+
+    async def _wait_for_connection(self, work: Coroutine[None, None, None]) -> None:
+        """Keep caller cancellation distinct from stop cancelling our worker."""
+        task = self._start_connection_task(work)
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            if not task.cancelling():
+                task.cancel()
+            await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+            raise
+        if not (self._expected_disconnect and task.cancelled()):
+            task.result()
 
     async def _ensure_connected(self) -> None:
         """Ensure connection to device is established."""
-        global global_connect_lock
         if self._expected_disconnect:
             return
         if self._connect_lock.locked():
@@ -551,6 +606,14 @@ class TuyaBLEDevice:
             )
         if self._client and self._client.is_connected and self._is_paired:
             return
+        await self._wait_for_connection(self._connect())
+
+    def _check_connection_cancelled(self) -> None:
+        # A backend can finish an operation even after receiving cancellation.
+        if self._expected_disconnect or asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
+
+    async def _connect(self) -> None:
         async with self._connect_lock:
             # Check again while holding the lock
             await asyncio.sleep(0.01)
@@ -558,6 +621,7 @@ class TuyaBLEDevice:
                 return
             attempts_count = 100
             while attempts_count > 0:
+                self._check_connection_cancelled()
                 attempts_count -= 1
                 if attempts_count == 0:
                     _LOGGER.error(
@@ -568,6 +632,7 @@ class TuyaBLEDevice:
                     raise BleakNotFoundError()
                 try:
                     async with global_connect_lock:
+                        self._check_connection_cancelled()
                         _LOGGER.debug(
                             "%s: Connecting; RSSI: %s", self.address, self.rssi
                         )
@@ -592,75 +657,63 @@ class TuyaBLEDevice:
                         "%s: communication failed", self.address, exc_info=True
                     )
                     continue
-                except:
+                except Exception:
                     _LOGGER.debug("%s: unexpected error",
                                   self.address, exc_info=True)
                     continue
 
-                if client and client.is_connected:
-                    _LOGGER.debug("%s: Connected; RSSI: %s",
-                                  self.address, self.rssi)
+                if not client or not client.is_connected:
+                    continue
+
+                notifying = ready = False
+                try:
+                    self._check_connection_cancelled()
                     self._client = client
-                    try:
-                        await self._client.start_notify(
-                            CHARACTERISTIC_NOTIFY, self._notification_handler
+                    await client.start_notify(
+                        CHARACTERISTIC_NOTIFY, self._notification_handler
+                    )
+                    notifying = True
+                    self._check_connection_cancelled()
+                    if self._client is not client or not client.is_connected:
+                        continue
+
+                    _LOGGER.debug("%s: Sending device info request", self.address)
+                    if not await self._send_packet_while_connected(
+                        TuyaBLECode.FUN_SENDER_DEVICE_INFO,
+                        bytes(0),
+                        0,
+                        True,
+                    ):
+                        _LOGGER.error(
+                            "%s: Sending device info request failed", self.address
                         )
-                    except:  # [BLEAK_EXCEPTIONS, BleakNotFoundError]:
-                        self._client = None
-                        _LOGGER.error("%s: starting notifications failed",
-                                      self.address, exc_info=True)
                         continue
-                else:
-                    continue
-
-                if self._client and self._client.is_connected:
-                    _LOGGER.debug(
-                        "%s: Sending device info request", self.address)
-                    try:
-                        if not await self._send_packet_while_connected(
-                            TuyaBLECode.FUN_SENDER_DEVICE_INFO,
-                            bytes(0),
-                            0,
-                            True,
-                        ):
-                            self._client = None
-                            _LOGGER.error(
-                                "%s: Sending device info request failed",
-                                self.address,
-                            )
-                            continue
-                    except:  # [BLEAK_EXCEPTIONS, BleakNotFoundError]:
-                        self._client = None
-                        _LOGGER.error("%s: Sending device info request failed",
-                                      self.address, exc_info=True)
+                    self._check_connection_cancelled()
+                    if self._client is not client or not client.is_connected:
                         continue
-                else:
-                    continue
 
-                if self._client and self._client.is_connected:
                     _LOGGER.debug("%s: Sending pairing request", self.address)
-                    try:
-                        if not await self._send_packet_while_connected(
-                            TuyaBLECode.FUN_SENDER_PAIR,
-                            self._build_pairing_request(),
-                            0,
-                            True,
-                        ):
-                            self._client = None
-                            _LOGGER.error(
-                                "%s: Sending pairing request failed",
-                                self.address,
-                            )
-                            continue
-                    except:  # [BLEAK_EXCEPTIONS, BleakNotFoundError]:
-                        self._client = None
-                        _LOGGER.error("%s: Sending pairing request failed",
-                                      self.address, exc_info=True)
+                    if not await self._send_packet_while_connected(
+                        TuyaBLECode.FUN_SENDER_PAIR,
+                        self._build_pairing_request(),
+                        0,
+                        True,
+                    ):
+                        _LOGGER.error(
+                            "%s: Sending pairing request failed", self.address
+                        )
                         continue
-                else:
-                    continue
-
-                break
+                    self._check_connection_cancelled()
+                    ready = self._client is client and client.is_connected
+                    if ready:
+                        break
+                except Exception:
+                    _LOGGER.error(
+                        "%s: Connection setup failed", self.address, exc_info=True
+                    )
+                finally:
+                    if not ready:
+                        await self._discard_client(client, notifying)
 
         if self._client:
             if self._client.is_connected:
@@ -674,27 +727,45 @@ class TuyaBLEDevice:
         else:
             _LOGGER.error("%s: No client device", self.address)
 
-    async def _reconnect(self) -> None:
-        """Attempt a reconnect"""
-        _LOGGER.debug("%s: Reconnect, ensuring connection", self.address)
-        async with self._seq_num_lock:
-            self._current_seq_num = 1
+    async def _discard_client(
+        self, client: BleakClientWithServiceCache, notifying: bool
+    ) -> None:
+        """Release a failed attempt before retrying, even if stop races cleanup."""
+        if self._client is client:
+            self._client = None
+            self._is_paired = False
+        self._discard_task = asyncio.create_task(self._close_client(client, notifying))
         try:
-            if self._expected_disconnect:
+            await asyncio.shield(self._discard_task)
+        except asyncio.CancelledError:
+            await asyncio.gather(self._discard_task, return_exceptions=True)
+            raise
+        except Exception:
+            _LOGGER.warning("%s: Failed to close client", self.address, exc_info=True)
+        finally:
+            self._discard_task = None
+
+    async def _reconnect(self) -> None:
+        """Attempt a reconnect."""
+        if not self._expected_disconnect:
+            await self._wait_for_connection(self._reconnect_loop())
+
+    async def _reconnect_loop(self) -> None:
+        """Keep every retry and backoff within the same owned task."""
+        while not self._expected_disconnect:
+            async with self._seq_num_lock:
+                self._current_seq_num = 1
+            try:
+                await self._connect()
                 return
-            await self._ensure_connected()
-            if self._expected_disconnect:
-                return
-            _LOGGER.debug("%s: Reconnect, connection ensured", self.address)
-        except BLEAK_EXCEPTIONS:  # BleakNotFoundError:
-            _LOGGER.debug(
-                "%s: Reconnect, failed to ensure connection - backing off",
-                self.address,
-                exc_info=True,
-            )
-            await asyncio.sleep(BLEAK_BACKOFF_TIME)
-            _LOGGER.debug("%s: Reconnecting again", self.address)
-            asyncio.create_task(self._reconnect())
+            except BLEAK_EXCEPTIONS:
+                self._check_connection_cancelled()
+                _LOGGER.debug(
+                    "%s: Reconnect, failed to ensure connection - backing off",
+                    self.address,
+                    exc_info=True,
+                )
+                await asyncio.sleep(BLEAK_BACKOFF_TIME)
 
     @staticmethod
     def _calc_crc16(data: bytes) -> int:
