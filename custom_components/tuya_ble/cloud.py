@@ -4,8 +4,9 @@ from __future__ import annotations
 import logging
 
 from dataclasses import dataclass
+from itertools import chain
 import json
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from homeassistant.const import CONF_ADDRESS, CONF_DEVICE_ID
 from homeassistant.core import HomeAssistant
@@ -88,6 +89,11 @@ CONF_TUYA_DEVICE_KEYS = [
 _cache: dict[str, TuyaCloudCacheItem] = {}
 
 
+def _login_fields(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy only the fields shared across devices on the same account."""
+    return {key: data[key] for key in CONF_TUYA_LOGIN_KEYS if key in data}
+
+
 class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
     """Cloud connected manager of the Tuya BLE devices credentials."""
 
@@ -148,13 +154,14 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
                 auth_type = data[CONF_AUTH_TYPE]
                 if type(auth_type) is AuthType:
                     data[CONF_AUTH_TYPE] = auth_type.value
-                cache_key = self._get_cache_key(data)
+                login = _login_fields(data)
+                cache_key = self._get_cache_key(login)
                 cache_item = _cache.get(cache_key)
                 if cache_item:
                     cache_item.api = api
-                    cache_item.login = data
+                    cache_item.login = login
                 else:
-                    _cache[cache_key] = TuyaCloudCacheItem(api, data, {})
+                    _cache[cache_key] = TuyaCloudCacheItem(api, login, {})
 
         return response
 
@@ -199,28 +206,18 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
                             }
 
     async def build_cache(self) -> None:
-        global _cache
-        data = {}
-        tuya_config_entries = self._hass.config_entries.async_entries(TUYA_DOMAIN)
-        for config_entry in tuya_config_entries:
-            data.clear()
-            data.update(config_entry.data)
-            key = self._get_cache_key(data)
+        entries = self._hass.config_entries.async_entries
+        for data in chain(
+            (entry.data for entry in entries(TUYA_DOMAIN)),
+            (entry.options for entry in entries(DOMAIN)),
+        ):
+            login = _login_fields(data)
+            if not login:
+                continue
+            key = self._get_cache_key(login)
             item = _cache.get(key)
             if item is None or len(item.credentials) == 0:
-                if self._is_login_success(await self._login(data, True)):
-                    item = _cache.get(key)
-                    if item and len(item.credentials) == 0:
-                        await self._fill_cache_item(item)
-
-        ble_config_entries = self._hass.config_entries.async_entries(DOMAIN)
-        for config_entry in ble_config_entries:
-            data.clear()
-            data.update(config_entry.options)
-            key = self._get_cache_key(data)
-            item = _cache.get(key)
-            if item is None or len(item.credentials) == 0:
-                if self._is_login_success(await self._login(data, True)):
+                if self._is_login_success(await self._login(login, True)):
                     item = _cache.get(key)
                     if item and len(item.credentials) == 0:
                         await self._fill_cache_item(item)
@@ -228,7 +225,7 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
     def get_login_from_cache(self) -> None:
         global _cache
         for cache_item in _cache.values():
-            self._data.update(cache_item.login)
+            self._data.update(_login_fields(cache_item.login))
             break
 
     async def get_device_credentials(
@@ -243,7 +240,13 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
         credentials: dict[str, any] | None = None
         result: TuyaBLEDeviceCredentials | None = None
 
-        if not force_update and self._has_credentials(self._data):
+        saved_address = self._data.get(CONF_ADDRESS)
+        same_device = (
+            saved_address is not None
+            and saved_address.replace("-", ":").upper()
+            == address.replace("-", ":").upper()
+        )
+        if not force_update and same_device and self._has_credentials(self._data):
             credentials = self._data.copy()
         else:
             cache_key: str | None = None
@@ -254,8 +257,9 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
                     if _cache[key].credentials.get(address) is not None:
                         cache_key = key
                         break
-            if cache_key:
-                item = _cache.get(cache_key)
+            if cache_key is None:
+                return None
+            item = _cache.get(cache_key)
             if item is None or force_update:
                 if self._is_login_success(await self.login(True)):
                     item = _cache.get(cache_key)
@@ -264,6 +268,12 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
 
             if item:
                 credentials = item.credentials.get(address)
+
+            if save_data and not same_device:
+                # The flow records the selected address even on a cache miss.
+                # A retry must not find the old fields under the new address.
+                for key in (CONF_ADDRESS, *CONF_TUYA_DEVICE_KEYS):
+                    self._data.pop(key, None)
 
         if credentials:
             result = TuyaBLEDeviceCredentials(
@@ -279,7 +289,7 @@ class HASSTuyaBLEDeviceManager(AbstaractTuyaBLEDeviceManager):
             _LOGGER.debug("Retrieved: %s", result)
             if save_data:
                 if item:
-                    self._data.update(item.login)
+                    self._data.update(_login_fields(item.login))
                 self._data.update(credentials)
 
         return result
